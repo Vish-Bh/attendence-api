@@ -20,3 +20,32 @@ The beacon sketch in `beacon/esp32_attendance_beacon.ino` requires the Arduino E
 ## Database status
 
 The current runtime database remains SQLite (`DB_PATH`) with versioned, transactional SQLite schema migrations. PostgreSQL runtime support and a PostgreSQL deployment profile are not yet implemented; do not treat this service as a PostgreSQL production deployment.
+
+## V2 smart scheduling
+
+Schema migration 4 adds courses, batches, subjects, rooms, student enrollments, teacher assignments, timetable slots, lecture requests, and v2 fields on lecture sessions. Existing v1 users, devices, classrooms, sessions, attendance records, and API routes remain compatible.
+
+Key v2 endpoints:
+
+- `POST /api/admin/courses`, `/api/admin/batches`, `/api/admin/subjects`, `/api/admin/rooms`
+- `POST /api/admin/enrollments`, `/api/admin/teacher-assignments`
+- `POST /api/admin/timetable/generate`, `/api/admin/timetable/publish`
+- `GET /api/timetable/batch/:batchId`, `/api/timetable/teacher/:teacherId`, `/api/timetable/free-slots`
+- `POST /api/teacher/extra-lectures`, `POST /api/requests`, `PATCH /api/requests/:id/respond`
+- `GET /api/student/timetable`, `/api/student/subject-attendance`
+
+Seed the sample BSc CS data with:
+
+```powershell
+$env:DB_PATH="C:\your\path\attendance.db"
+npm run seed
+```
+
+Run verification with:
+
+```powershell
+npm test
+npm start
+```
+
+Schema migration 5 adds holiday/exam exceptions, faculty leave requests, timetable version snapshots, and classroom network-profile labels. Configure date ranges in the admin **Holiday / Exam Calendar** tab; holidays and exam ranges suppress free-slot results and are excluded from attendance percentage calculations. Teachers can submit daily leave from `POST /api/teacher/leave`; administrators review eligible free substitutes in `GET /api/admin/faculty-leaves` and reassign with `POST /api/admin/faculty-leaves/:id/reassign`. Timetable publish automatically saves the previous published rows; view snapshots at `GET /api/admin/timetable/history` and restore with `POST /api/admin/timetable/history/:snapshotId/rollback`.

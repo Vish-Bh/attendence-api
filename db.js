@@ -161,6 +161,126 @@ function createDatabase(databasePath = process.env.DB_PATH) {
       UNIQUE(session_id, roll_no),
       UNIQUE(session_id, device_id)
     );
+    CREATE TABLE IF NOT EXISTS courses (
+      id TEXT PRIMARY KEY,
+      code TEXT NOT NULL UNIQUE,
+      name TEXT NOT NULL,
+      semester INTEGER NOT NULL,
+      working_days TEXT NOT NULL DEFAULT '["MON","TUE","WED","THU","FRI"]',
+      max_lectures_per_day INTEGER NOT NULL DEFAULT 6,
+      slot_duration_minutes INTEGER NOT NULL DEFAULT 60,
+      day_start_time TEXT NOT NULL DEFAULT '09:00',
+      break_slots TEXT NOT NULL DEFAULT '[]',
+      active INTEGER NOT NULL DEFAULT 1,
+      created_at TEXT NOT NULL
+    );
+    CREATE TABLE IF NOT EXISTS batches (
+      id TEXT PRIMARY KEY,
+      course_id TEXT NOT NULL,
+      name TEXT NOT NULL,
+      strength INTEGER NOT NULL DEFAULT 0,
+      active INTEGER NOT NULL DEFAULT 1,
+      created_at TEXT NOT NULL,
+      FOREIGN KEY (course_id) REFERENCES courses(id) ON DELETE CASCADE,
+      UNIQUE(course_id, name)
+    );
+    CREATE TABLE IF NOT EXISTS subjects (
+      id TEXT PRIMARY KEY,
+      course_id TEXT NOT NULL,
+      code TEXT NOT NULL,
+      name TEXT NOT NULL,
+      type TEXT NOT NULL CHECK(type IN ('THEORY','LAB')),
+      weekly_lectures_required INTEGER NOT NULL,
+      consecutive_slots INTEGER NOT NULL DEFAULT 1,
+      requires_room_type TEXT NOT NULL CHECK(requires_room_type IN ('CLASSROOM','LAB')),
+      active INTEGER NOT NULL DEFAULT 1,
+      created_at TEXT NOT NULL,
+      FOREIGN KEY (course_id) REFERENCES courses(id) ON DELETE CASCADE,
+      UNIQUE(course_id, code)
+    );
+    CREATE TABLE IF NOT EXISTS rooms (
+      id TEXT PRIMARY KEY,
+      name TEXT NOT NULL UNIQUE,
+      type TEXT NOT NULL CHECK(type IN ('CLASSROOM','LAB')),
+      capacity INTEGER NOT NULL,
+      network_profile TEXT,
+      active INTEGER NOT NULL DEFAULT 1,
+      created_at TEXT NOT NULL
+    );
+    CREATE TABLE IF NOT EXISTS enrollments (
+      id TEXT PRIMARY KEY,
+      student_id TEXT NOT NULL,
+      course_id TEXT NOT NULL,
+      batch_id TEXT,
+      subject_id TEXT,
+      created_at TEXT NOT NULL,
+      FOREIGN KEY (student_id) REFERENCES students(id) ON DELETE CASCADE,
+      FOREIGN KEY (course_id) REFERENCES courses(id) ON DELETE CASCADE,
+      FOREIGN KEY (batch_id) REFERENCES batches(id) ON DELETE CASCADE,
+      FOREIGN KEY (subject_id) REFERENCES subjects(id) ON DELETE CASCADE,
+      UNIQUE(student_id, course_id, batch_id, subject_id)
+    );
+    CREATE TABLE IF NOT EXISTS teacher_assignments (
+      id TEXT PRIMARY KEY,
+      teacher_id TEXT NOT NULL,
+      course_id TEXT NOT NULL,
+      batch_id TEXT NOT NULL,
+      subject_id TEXT NOT NULL,
+      active INTEGER NOT NULL DEFAULT 1,
+      created_at TEXT NOT NULL,
+      FOREIGN KEY (teacher_id) REFERENCES users(id) ON DELETE CASCADE,
+      FOREIGN KEY (course_id) REFERENCES courses(id) ON DELETE CASCADE,
+      FOREIGN KEY (batch_id) REFERENCES batches(id) ON DELETE CASCADE,
+      FOREIGN KEY (subject_id) REFERENCES subjects(id) ON DELETE CASCADE,
+      UNIQUE(teacher_id, course_id, batch_id, subject_id)
+    );
+    CREATE TABLE IF NOT EXISTS timetable_slots (
+      id TEXT PRIMARY KEY,
+      batch_id TEXT NOT NULL,
+      course_id TEXT NOT NULL,
+      subject_id TEXT NOT NULL,
+      teacher_id TEXT NOT NULL,
+      room_id TEXT NOT NULL,
+      day_of_week TEXT NOT NULL,
+      slot_index INTEGER NOT NULL,
+      start_time TEXT NOT NULL,
+      end_time TEXT NOT NULL,
+      is_recurring INTEGER NOT NULL DEFAULT 1,
+      date_override TEXT,
+      active INTEGER NOT NULL DEFAULT 1,
+      created_at TEXT NOT NULL,
+      FOREIGN KEY (batch_id) REFERENCES batches(id) ON DELETE CASCADE,
+      FOREIGN KEY (course_id) REFERENCES courses(id) ON DELETE CASCADE,
+      FOREIGN KEY (subject_id) REFERENCES subjects(id) ON DELETE CASCADE,
+      FOREIGN KEY (teacher_id) REFERENCES users(id),
+      FOREIGN KEY (room_id) REFERENCES rooms(id)
+    );
+    CREATE TABLE IF NOT EXISTS lecture_requests (
+      id TEXT PRIMARY KEY,
+      type TEXT NOT NULL CHECK(type IN ('TAKEOVER','SWAP','EXTRA_LECTURE')),
+      requester_teacher_id TEXT NOT NULL,
+      target_teacher_id TEXT,
+      target_slot_id TEXT,
+      swap_slot_id TEXT,
+      proposed_room_id TEXT,
+      proposed_day TEXT,
+      proposed_slot_index INTEGER,
+      proposed_date TEXT,
+      subject_id TEXT,
+      batch_id TEXT,
+      reason TEXT,
+      status TEXT NOT NULL DEFAULT 'PENDING' CHECK(status IN ('PENDING','APPROVED','REJECTED','CANCELLED')),
+      created_at TEXT NOT NULL,
+      resolved_at TEXT,
+      resolved_by TEXT,
+      FOREIGN KEY (requester_teacher_id) REFERENCES users(id),
+      FOREIGN KEY (target_teacher_id) REFERENCES users(id),
+      FOREIGN KEY (target_slot_id) REFERENCES timetable_slots(id),
+      FOREIGN KEY (swap_slot_id) REFERENCES timetable_slots(id),
+      FOREIGN KEY (proposed_room_id) REFERENCES rooms(id),
+      FOREIGN KEY (subject_id) REFERENCES subjects(id),
+      FOREIGN KEY (batch_id) REFERENCES batches(id)
+    );
     CREATE INDEX IF NOT EXISTS idx_sessions_active ON sessions(active, expires_at);
     CREATE INDEX IF NOT EXISTS idx_records_session ON attendance_records(session_id);
   `);
@@ -205,6 +325,138 @@ function createDatabase(databasePath = process.env.DB_PATH) {
     applyMigration(3, () => {
       if (!recordColumns.includes("source_ip")) db.exec("ALTER TABLE attendance_records ADD COLUMN source_ip TEXT");
     });
+    version = 3;
+  }
+  if (version < 4) {
+    applyMigration(4, () => {
+      const lectureColumns = new Set(db.prepare("PRAGMA table_info(lecture_sessions)").all().map((column) => column.name));
+      const additions = [
+        ["timetable_slot_id", "ALTER TABLE lecture_sessions ADD COLUMN timetable_slot_id TEXT"],
+        ["subject_id", "ALTER TABLE lecture_sessions ADD COLUMN subject_id TEXT"],
+        ["batch_id", "ALTER TABLE lecture_sessions ADD COLUMN batch_id TEXT"],
+        ["session_type", "ALTER TABLE lecture_sessions ADD COLUMN session_type TEXT DEFAULT 'REGULAR'"],
+        ["manual_review_state", "ALTER TABLE lecture_sessions ADD COLUMN manual_review_state TEXT DEFAULT 'OPEN'"],
+      ];
+      for (const [column, statement] of additions) {
+        if (!lectureColumns.has(column)) db.exec(statement);
+      }
+      db.exec(`
+        CREATE UNIQUE INDEX IF NOT EXISTS idx_timetable_slot_position
+        ON timetable_slots(batch_id, day_of_week, slot_index, date_override)
+        WHERE active = 1;
+        CREATE INDEX IF NOT EXISTS idx_teacher_slot
+        ON timetable_slots(teacher_id, day_of_week, slot_index, date_override);
+        CREATE INDEX IF NOT EXISTS idx_room_slot
+        ON timetable_slots(room_id, day_of_week, slot_index, date_override);
+        CREATE INDEX IF NOT EXISTS idx_enrollment_student
+        ON enrollments(student_id, course_id, batch_id, subject_id);
+      `);
+    });
+    version = 4;
+  }
+  if (version < 5) {
+    applyMigration(5, () => {
+      const classroomColumns = new Set(db.prepare("PRAGMA table_info(classrooms)").all().map((column) => column.name));
+      if (!classroomColumns.has("network_profile")) {
+        db.exec("ALTER TABLE classrooms ADD COLUMN network_profile TEXT");
+      }
+      db.exec(`
+        CREATE TABLE IF NOT EXISTS holidays (
+          id TEXT PRIMARY KEY,
+          name TEXT NOT NULL,
+          start_date TEXT NOT NULL,
+          end_date TEXT NOT NULL,
+          type TEXT NOT NULL CHECK(type IN ('HOLIDAY','EXAM')),
+          created_by TEXT,
+          created_at TEXT NOT NULL,
+          CHECK(start_date <= end_date),
+          FOREIGN KEY (created_by) REFERENCES users(id)
+        );
+        CREATE TABLE IF NOT EXISTS faculty_leaves (
+          id TEXT PRIMARY KEY,
+          teacher_id TEXT NOT NULL,
+          leave_date TEXT NOT NULL,
+          reason TEXT,
+          status TEXT NOT NULL DEFAULT 'OPEN' CHECK(status IN ('OPEN','RESOLVED','CANCELLED')),
+          created_at TEXT NOT NULL,
+          resolved_at TEXT,
+          resolved_by TEXT,
+          FOREIGN KEY (teacher_id) REFERENCES users(id),
+          FOREIGN KEY (resolved_by) REFERENCES users(id),
+          UNIQUE(teacher_id, leave_date)
+        );
+        CREATE TABLE IF NOT EXISTS timetable_snapshots (
+          id TEXT PRIMARY KEY,
+          course_ids_json TEXT NOT NULL,
+          batch_ids_json TEXT NOT NULL,
+          slots_json TEXT NOT NULL,
+          created_by TEXT,
+          created_at TEXT NOT NULL,
+          FOREIGN KEY (created_by) REFERENCES users(id)
+        );
+        CREATE INDEX IF NOT EXISTS idx_holidays_dates ON holidays(start_date, end_date);
+        CREATE INDEX IF NOT EXISTS idx_faculty_leave_date ON faculty_leaves(leave_date, status);
+        CREATE INDEX IF NOT EXISTS idx_timetable_snapshots_created ON timetable_snapshots(created_at);
+      `);
+    });
+    version = 5;
+  }
+  if (version < 6) {
+    applyMigration(6, () => {
+      const attendanceColumns = new Set(db.prepare("PRAGMA table_info(lecture_attendance)").all().map((column) => column.name));
+      const sessionColumns = new Set(db.prepare("PRAGMA table_info(lecture_sessions)").all().map((column) => column.name));
+      const slotColumns = new Set(db.prepare("PRAGMA table_info(timetable_slots)").all().map((column) => column.name));
+      if (!attendanceColumns.has("verification_method")) {
+        db.exec("ALTER TABLE lecture_attendance ADD COLUMN verification_method TEXT DEFAULT 'DEVICE'");
+      }
+      if (!sessionColumns.has("academic_room_id")) {
+        db.exec("ALTER TABLE lecture_sessions ADD COLUMN academic_room_id TEXT");
+      }
+      if (!slotColumns.has("slot_type")) {
+        db.exec("ALTER TABLE timetable_slots ADD COLUMN slot_type TEXT NOT NULL DEFAULT 'REGULAR'");
+      }
+      db.exec(`
+        CREATE TABLE IF NOT EXISTS attendance_disputes (
+          id TEXT PRIMARY KEY,
+          student_id TEXT NOT NULL,
+          session_id TEXT NOT NULL,
+          subject_id TEXT,
+          reason TEXT NOT NULL,
+          status TEXT NOT NULL DEFAULT 'PENDING' CHECK(status IN ('PENDING','APPROVED','REJECTED')),
+          created_at TEXT NOT NULL,
+          resolved_at TEXT,
+          resolved_by TEXT,
+          FOREIGN KEY (student_id) REFERENCES students(id) ON DELETE CASCADE,
+          FOREIGN KEY (session_id) REFERENCES lecture_sessions(id) ON DELETE CASCADE,
+          FOREIGN KEY (subject_id) REFERENCES subjects(id),
+          FOREIGN KEY (resolved_by) REFERENCES users(id)
+        );
+        CREATE TABLE IF NOT EXISTS attendance_pin_attempts (
+          id INTEGER PRIMARY KEY AUTOINCREMENT,
+          session_id TEXT NOT NULL,
+          source_ip TEXT NOT NULL,
+          attempted_at TEXT NOT NULL
+        );
+        CREATE INDEX IF NOT EXISTS idx_attendance_disputes_session_status
+          ON attendance_disputes(session_id,status,created_at);
+        CREATE INDEX IF NOT EXISTS idx_pin_attempts_session_ip_time
+          ON attendance_pin_attempts(session_id,source_ip,attempted_at);
+      `);
+    });
+    version = 6;
+  }
+  if (version < 7) {
+    applyMigration(7, () => {
+      const attemptColumns = new Set(db.prepare("PRAGMA table_info(attendance_pin_attempts)").all().map((column) => column.name));
+      if (!attemptColumns.has("student_id")) {
+        db.exec("ALTER TABLE attendance_pin_attempts ADD COLUMN student_id TEXT");
+      }
+      db.exec(`
+        CREATE INDEX IF NOT EXISTS idx_pin_attempts_session_student_time
+          ON attendance_pin_attempts(session_id,student_id,attempted_at);
+      `);
+    });
+    version = 7;
   }
   return db;
 }

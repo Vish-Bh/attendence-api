@@ -9,6 +9,7 @@ const request = require("supertest");
 const { createApp } = require("./app");
 const { createDatabase } = require("./db");
 const { isTrustedClient, parseCidrs, parseNetworkProfileCidrs } = require("./network");
+const { generateTimetable } = require("./services/timetableGenerator");
 
 const TEST_NETWORK_PROFILES = parseNetworkProfileCidrs(
   "Room101=192.168.137.0/24;Room102=10.20.0.0/24",
@@ -32,6 +33,81 @@ function createTestApp(clientAddress = "192.168.137.42", networkProfileCidrs = T
     ...APP_TEST_OPTIONS,
   });
   return { app, database };
+}
+
+async function createTeacherV2Fixture(studentCount = 1, sessionStatus = "FINALIZED") {
+  const { app, database } = createTestApp();
+  const now = new Date();
+  const createdAt = now.toISOString();
+  const admin = await request(app).post("/api/auth/login")
+    .send({ email: "admin@school.local", password: "ChangeMe123!" }).expect(200);
+  const teacher = await request(app).post("/api/admin/teachers")
+    .set("Authorization", `Bearer ${admin.body.token}`)
+    .send({
+      staffId: "V2-WORKFLOW-TEACHER",
+      email: `workflow-${Date.now()}@school.local`,
+      name: "Workflow Teacher",
+      password: "Teacher123!",
+    }).expect(201);
+  const teacherLogin = await request(app).post("/api/auth/login")
+    .send({ email: teacher.body.email, password: "Teacher123!" }).expect(200);
+  database.prepare(`
+    INSERT INTO courses
+      (id,code,name,semester,working_days,max_lectures_per_day,slot_duration_minutes,day_start_time,break_slots,active,created_at)
+    VALUES ('workflow-course','WF','Workflow Course',1,'["MON","TUE","WED","THU","FRI"]',6,60,'09:00','[]',1,?)
+  `).run(createdAt);
+  database.prepare("INSERT INTO batches (id,course_id,name,strength,active,created_at) VALUES ('workflow-batch','workflow-course','WF-A',40,1,?)")
+    .run(createdAt);
+  database.prepare(`
+    INSERT INTO subjects
+      (id,course_id,code,name,type,weekly_lectures_required,consecutive_slots,requires_room_type,active,created_at)
+    VALUES ('workflow-subject','workflow-course','WF-101','Workflow Subject','THEORY',3,1,'CLASSROOM',1,?)
+  `).run(createdAt);
+  database.prepare(`
+    INSERT INTO teacher_assignments (id,teacher_id,course_id,batch_id,subject_id,active,created_at)
+    VALUES ('workflow-assignment',?,'workflow-course','workflow-batch','workflow-subject',1,?)
+  `).run(teacher.body.id, createdAt);
+  for (let index = 1; index <= studentCount; index += 1) {
+    const studentId = `workflow-student-${index}`;
+    database.prepare(`
+      INSERT INTO students (id,roll_no,name,active,created_at)
+      VALUES (?, ?, ?, 1, ?)
+    `).run(studentId, `WF${String(index).padStart(3, "0")}`, `Workflow Student ${index}`, createdAt);
+    database.prepare(`
+      INSERT INTO devices (id,student_id,binding_hash,status,created_at)
+      VALUES (?, ?, ?, 'APPROVED', ?)
+    `).run(`workflow-device-${index}`, studentId, `workflow-binding-${index}`, createdAt);
+    database.prepare(`
+      INSERT INTO enrollments (id,student_id,course_id,batch_id,subject_id,created_at)
+      VALUES (?, ?, 'workflow-course','workflow-batch','workflow-subject',?)
+    `).run(`workflow-enrollment-${index}`, studentId, createdAt);
+  }
+  const start = new Date(now.getTime() - 60 * 60_000);
+  const end = new Date(now.getTime() - 30 * 60_000);
+  database.prepare(`
+    INSERT INTO lecture_sessions
+      (id,class_id,teacher_id,room_id,subject,started_at,planned_end_at,start_window_end,end_window_start,
+       status,created_at,timetable_slot_id,subject_id,batch_id,session_type)
+    VALUES ('workflow-session',NULL,?,NULL,'Workflow Subject',?,?,?,?,? ,?,'workflow-slot',
+       'workflow-subject','workflow-batch','REGULAR')
+  `).run(
+    teacher.body.id,
+    start.toISOString(),
+    end.toISOString(),
+    new Date(start.getTime() + 5 * 60_000).toISOString(),
+    new Date(end.getTime() - 5 * 60_000).toISOString(),
+    sessionStatus,
+    createdAt,
+  );
+  return {
+    app,
+    database,
+    adminToken: admin.body.token,
+    teacher: teacher.body,
+    teacherToken: teacherLogin.body.token,
+    sessionId: "workflow-session",
+    now,
+  };
 }
 
 test("server ping responds with readiness details", async () => {
@@ -111,7 +187,7 @@ test("adds source IP storage when opening an existing attendance database", () =
   assert.ok(columns.includes("source_ip"));
   const migrationVersions = database.prepare("SELECT version FROM schema_migrations ORDER BY version").all()
     .map((migration) => migration.version);
-  assert.deepEqual(migrationVersions, [1, 2, 3]);
+  assert.deepEqual(migrationVersions, [1, 2, 3, 4, 5, 6, 7]);
   database.close();
 });
 
@@ -127,12 +203,12 @@ test("refuses startup without explicit production secrets", () => {
   database.close();
 });
 
-test("legacy unauthenticated attendance and session routes are removed", async () => {
+test("legacy session routes are removed and PIN attendance requires session data", async () => {
   const { app, database } = createTestApp();
   await request(app).post("/api/sessions/start").send({}).expect(404);
   await request(app).post("/api/sessions/old/stop").send({}).expect(404);
   await request(app).get("/api/sessions/active").expect(404);
-  await request(app).post("/api/attendance/mark").send({}).expect(404);
+  await request(app).post("/api/attendance/mark").send({}).expect(400);
   await request(app).get("/api/sessions/old/records").expect(404);
   database.close();
 });
@@ -517,5 +593,331 @@ test("enforces START and END windows and accepts signed dual checkpoints", async
   const summary = await request(app).get(`/api/sessions/${sessionId}/summary`)
     .set("Authorization", `Bearer ${adminLogin.body.token}`).expect(200);
   assert.equal(summary.body.counts.PRESENT, 1);
+  database.close();
+});
+
+test("rotating backup PIN accepts valid code and records PIN verification", async () => {
+  const fixture = await createTeacherV2Fixture(1, "ACTIVE_LECTURE");
+  fixture.database.prepare(`
+    UPDATE lecture_sessions SET started_at=?,start_window_end=?,end_window_start=?,planned_end_at=?
+    WHERE id=?
+  `).run(
+    new Date(fixture.now.getTime() - 60_000).toISOString(),
+    new Date(fixture.now.getTime() + 60_000).toISOString(),
+    new Date(fixture.now.getTime() + 4 * 60_000).toISOString(),
+    new Date(fixture.now.getTime() + 10 * 60_000).toISOString(),
+    fixture.sessionId,
+  );
+  const headers = { Authorization: `Bearer ${fixture.teacherToken}` };
+  const pin = await request(fixture.app).get(`/api/sessions/${fixture.sessionId}/backup-pin`)
+    .set(headers).expect(200);
+  assert.match(pin.body.pin, /^\d{6}$/);
+  assert.ok(Date.parse(pin.body.expiresAt) > fixture.now.getTime());
+  await request(fixture.app).post("/api/attendance/mark")
+    .send({ sessionId: fixture.sessionId, studentId: "workflow-student-1", pin: "000000" })
+    .expect((response) => {
+      if (pin.body.pin !== "000000") {
+        assert.equal(response.status, 403);
+        assert.equal(response.body.code, "INVALID_BACKUP_PIN");
+      }
+    });
+  const marked = await request(fixture.app).post("/api/attendance/mark")
+    .send({ sessionId: fixture.sessionId, studentId: "workflow-student-1", pin: pin.body.pin }).expect(201);
+  assert.equal(marked.body.verificationMethod, "PIN");
+  const attendance = fixture.database.prepare(`
+    SELECT final_status,verification_method FROM lecture_attendance
+    WHERE session_id=? AND student_id=?
+  `).get(fixture.sessionId, "workflow-student-1");
+  assert.deepEqual({ ...attendance }, { final_status: "PRESENT", verification_method: "PIN" });
+  fixture.database.close();
+});
+
+test("batch manual review requires reasons and writes audit rows", async () => {
+  const fixture = await createTeacherV2Fixture(1);
+  const headers = { Authorization: `Bearer ${fixture.teacherToken}` };
+  await request(fixture.app).patch(`/api/sessions/${fixture.sessionId}/review`)
+    .set(headers)
+    .send({ changes: [{ studentId: "workflow-student-1", status: "LATE" }] })
+    .expect(400);
+  const response = await request(fixture.app).patch(`/api/sessions/${fixture.sessionId}/review`)
+    .set(headers)
+    .send({ changes: [
+      { studentId: "workflow-student-1", status: "EXCUSED", reason: "Medical note reviewed" },
+    ] }).expect(200);
+  assert.equal(response.body.reviewed, 1);
+  const record = fixture.database.prepare(`
+    SELECT override_status,override_reason,final_status FROM lecture_attendance
+    WHERE session_id=? AND student_id=?
+  `).get(fixture.sessionId, "workflow-student-1");
+  assert.deepEqual({ ...record }, {
+    override_status: "EXCUSED",
+    override_reason: "Medical note reviewed",
+    final_status: "EXCUSED",
+  });
+  assert.equal(fixture.database.prepare("SELECT COUNT(*) AS count FROM audit_logs WHERE action='ATTENDANCE_OVERRIDE'")
+    .get().count, 1);
+  fixture.database.close();
+});
+
+test("student disputes can be approved into present attendance with audit logging", async () => {
+  const fixture = await createTeacherV2Fixture(1);
+  const submitted = await request(fixture.app).post("/api/student/disputes")
+    .send({
+      studentId: "workflow-student-1",
+      bindingHash: "workflow-binding-1",
+      sessionId: fixture.sessionId,
+      reason: "I checked in but the app did not sync.",
+    }).expect(201);
+  const headers = { Authorization: `Bearer ${fixture.teacherToken}` };
+  const inbox = await request(fixture.app).get("/api/teacher/disputes").set(headers).expect(200);
+  assert.equal(inbox.body.disputes[0].id, submitted.body.id);
+  await request(fixture.app).patch(`/api/teacher/disputes/${submitted.body.id}/respond`)
+    .set(headers).send({ action: "APPROVE" }).expect(200);
+  const attendance = fixture.database.prepare(`
+    SELECT override_status,final_status,verification_method FROM lecture_attendance
+    WHERE session_id=? AND student_id=?
+  `).get(fixture.sessionId, "workflow-student-1");
+  assert.deepEqual({ ...attendance }, {
+    override_status: "PRESENT",
+    final_status: "PRESENT",
+    verification_method: "DISPUTE",
+  });
+  assert.equal(fixture.database.prepare("SELECT COUNT(*) AS count FROM audit_logs WHERE action='ATTENDANCE_DISPUTE_APPROVED'")
+    .get().count, 1);
+  fixture.database.close();
+});
+
+test("teacher defaulter analytics calculates must-attend recovery and skips holidays", async () => {
+  const fixture = await createTeacherV2Fixture(3);
+  const headers = { Authorization: `Bearer ${fixture.teacherToken}` };
+  const sessions = [fixture.sessionId];
+  const adminId = fixture.database.prepare("SELECT id FROM users WHERE role='ADMIN' LIMIT 1").get().id;
+  for (let index = 2; index <= 5; index += 1) {
+    const id = `workflow-session-${index}`;
+    sessions.push(id);
+    const date = index === 5 ? "2026-02-02" : new Date(fixture.now.getTime() - index * 60 * 60_000).toISOString();
+    const startedAt = index === 5 ? `${date}T09:00:00.000Z` : date;
+    const plannedEndAt = index === 5 ? `${date}T10:00:00.000Z` : new Date(Date.parse(date) + 60 * 60_000).toISOString();
+    fixture.database.prepare(`
+      INSERT INTO lecture_sessions
+        (id,class_id,teacher_id,room_id,subject,started_at,planned_end_at,status,created_at,subject_id,batch_id)
+      VALUES (?,NULL,?,NULL,'Workflow Subject',?,?,'FINALIZED',?,'workflow-subject','workflow-batch')
+    `).run(id, fixture.teacher.id, startedAt, plannedEndAt, fixture.now.toISOString());
+  }
+  fixture.database.prepare(`
+    INSERT INTO holidays (id,name,start_date,end_date,type,created_by,created_at)
+    VALUES ('workflow-holiday','Exam week','2026-02-02','2026-02-02','EXAM',?,?)
+  `).run(adminId, fixture.now.toISOString());
+  const attendanceCounts = [2,3,0];
+  for (let studentIndex = 1; studentIndex <= 3; studentIndex += 1) {
+    for (let sessionIndex = 0; sessionIndex < sessions.length; sessionIndex += 1) {
+      const isHolidaySession = sessionIndex === 4;
+      const present = isHolidaySession || sessionIndex < attendanceCounts[studentIndex - 1];
+      fixture.database.prepare(`
+        INSERT INTO lecture_attendance (id,session_id,student_id,final_status,updated_at)
+        VALUES (?, ?, ?, ?, ?)
+      `).run(
+        `workflow-attendance-${studentIndex}-${sessionIndex}`,
+        sessions[sessionIndex],
+        `workflow-student-${studentIndex}`,
+        present ? "PRESENT" : "ABSENT",
+        fixture.now.toISOString(),
+      );
+    }
+  }
+  const response = await request(fixture.app)
+    .get("/api/teacher/analytics/defaulters?batchId=workflow-batch&subjectId=workflow-subject")
+    .set(headers).expect(200);
+  assert.equal(response.body.totalConducted, 4);
+  assert.equal(response.body.defaulterCount, 2);
+  assert.equal(response.body.classAverage, 41.7);
+  assert.deepEqual(response.body.students.map((student) => student.mustAttendNext), [4,0,12]);
+  fixture.database.close();
+});
+
+test("generates a quota-complete timetable preview and reports infeasible assignments", () => {
+  const { app, database } = createTestApp();
+  void app;
+  const now = new Date().toISOString();
+  database.prepare(`
+    INSERT INTO courses
+      (id,code,name,semester,working_days,max_lectures_per_day,slot_duration_minutes,day_start_time,break_slots,active,created_at)
+    VALUES ('course-csp','CS2','CSP Course',2,'["MON","TUE","WED"]',4,60,'09:00','[2]',1,?)
+  `).run(now);
+  database.prepare("INSERT INTO batches (id,course_id,name,strength,active,created_at) VALUES ('batch-csp','course-csp','CS-A',40,1,?)")
+    .run(now);
+  database.prepare(`
+    INSERT INTO subjects
+      (id,course_id,code,name,type,weekly_lectures_required,consecutive_slots,requires_room_type,active,created_at)
+    VALUES ('subject-csp','course-csp','CS-201','Algorithms','THEORY',3,1,'CLASSROOM',1,?)
+  `).run(now);
+  database.prepare("INSERT INTO rooms (id,name,type,capacity,network_profile,active,created_at) VALUES ('room-csp','CSP Room','CLASSROOM',50,NULL,1,?)")
+    .run(now);
+  const login = null;
+  void login;
+  database.prepare(`
+    INSERT INTO users (id,staff_id,email,name,password_hash,role,active,created_at)
+    VALUES ('teacher-csp','TCSP','csp@school.local','CSP Teacher','unused','TEACHER',1,?)
+  `).run(now);
+  database.prepare(`
+    INSERT INTO teacher_assignments
+      (id,teacher_id,course_id,batch_id,subject_id,active,created_at)
+    VALUES ('assignment-csp','teacher-csp','course-csp','batch-csp','subject-csp',1,?)
+  `).run(now);
+
+  const result = generateTimetable(database, { courseId: "course-csp", batchId: "batch-csp" });
+  assert.equal(result.ok, true);
+  assert.equal(result.quality.quotaMet, true);
+  assert.equal(result.grid.length, 3);
+
+  database.prepare("DELETE FROM teacher_assignments WHERE id = 'assignment-csp'").run();
+  const infeasible = generateTimetable(database, { courseId: "course-csp", batchId: "batch-csp" });
+  assert.equal(infeasible.ok, false);
+  assert.match(infeasible.conflict, /no assigned teacher/i);
+  database.close();
+});
+
+test("calendar exceptions block free slots and timetable versions can be restored", async () => {
+  const { app, database } = createTestApp();
+  const now = new Date().toISOString();
+  const admin = await request(app).post("/api/auth/login")
+    .send({ email: "admin@school.local", password: "ChangeMe123!" }).expect(200);
+  const token = admin.body.token;
+  database.prepare(`
+    INSERT INTO courses
+      (id,code,name,semester,working_days,max_lectures_per_day,slot_duration_minutes,day_start_time,break_slots,active,created_at)
+    VALUES ('course-calendar','CAL','Calendar Course',1,'["MON","TUE"]',4,60,'09:00','[]',1,?)
+  `).run(now);
+  database.prepare("INSERT INTO batches (id,course_id,name,strength,active,created_at) VALUES ('batch-calendar','course-calendar','CAL-A',20,1,?)")
+    .run(now);
+  database.prepare(`
+    INSERT INTO subjects
+      (id,course_id,code,name,type,weekly_lectures_required,consecutive_slots,requires_room_type,active,created_at)
+    VALUES ('subject-calendar','course-calendar','CAL-1','Calendar Subject','THEORY',1,1,'CLASSROOM',1,?)
+  `).run(now);
+  database.prepare("INSERT INTO rooms (id,name,type,capacity,active,created_at) VALUES ('room-calendar','Calendar Room','CLASSROOM',30,1,?)")
+    .run(now);
+  database.prepare("INSERT INTO students (id,roll_no,name,active,created_at) VALUES ('student-calendar','CAL001','Calendar Student',1,?)")
+    .run(now);
+  database.prepare("INSERT INTO devices (id,student_id,binding_hash,status,created_at) VALUES ('device-calendar','student-calendar','calendar-binding','APPROVED',?)")
+    .run(now);
+  database.prepare(`
+    INSERT INTO enrollments (id,student_id,course_id,batch_id,subject_id,created_at)
+    VALUES ('enrollment-calendar','student-calendar','course-calendar','batch-calendar','subject-calendar',?)
+  `).run(now);
+  database.prepare(`
+    INSERT INTO timetable_slots
+      (id,batch_id,course_id,subject_id,teacher_id,room_id,day_of_week,slot_index,start_time,end_time,is_recurring,date_override,active,created_at)
+    VALUES ('slot-calendar','batch-calendar','course-calendar','subject-calendar',
+      (SELECT id FROM users WHERE role='ADMIN' LIMIT 1),'room-calendar','MON',0,'09:00','10:00',1,NULL,1,?)
+  `).run(now);
+
+  await request(app).post("/api/admin/holidays").set("Authorization", `Bearer ${token}`)
+    .send({ name: "Exam week", startDate: "2026-01-05", endDate: "2026-01-09", type: "EXAM" })
+    .expect(201);
+  const free = await request(app).get("/api/timetable/free-slots?date=2026-01-05&batchId=batch-calendar&roomType=CLASSROOM")
+    .set("Authorization", `Bearer ${token}`).expect(200);
+  assert.deepEqual(free.body.slots, []);
+  const studentSchedule = await request(app)
+    .get("/api/student/timetable?studentId=student-calendar&bindingHash=calendar-binding&date=2026-01-05")
+    .expect(200);
+  assert.equal(studentSchedule.body.calendarException.type, "EXAM");
+  assert.deepEqual(studentSchedule.body.slots, []);
+  const adminId = database.prepare("SELECT id FROM users WHERE role='ADMIN' LIMIT 1").get().id;
+  database.prepare(`
+    INSERT INTO lecture_sessions
+      (id,class_id,teacher_id,room_id,subject,started_at,planned_end_at,status,created_at,subject_id,batch_id)
+    VALUES ('session-calendar',NULL,?,NULL,'Calendar Subject','2026-01-06T09:00:00.000Z',
+      '2026-01-06T10:00:00.000Z','FINALIZED',?,'subject-calendar','batch-calendar')
+  `).run(adminId, now);
+  database.prepare(`
+    INSERT INTO lecture_attendance (id,session_id,student_id,final_status,updated_at)
+    VALUES ('attendance-calendar','session-calendar','student-calendar','PRESENT',?)
+  `).run(now);
+  const attendanceSummary = await request(app)
+    .get("/api/student/subject-attendance?studentId=student-calendar&bindingHash=calendar-binding")
+    .expect(200);
+  assert.equal(attendanceSummary.body.subjects[0].total, 0);
+  assert.equal(attendanceSummary.body.subjects[0].attended, 0);
+
+  const published = await request(app).post("/api/admin/timetable/publish")
+    .set("Authorization", `Bearer ${token}`)
+    .send({ grid: [{
+      batchId: "batch-calendar", courseId: "course-calendar", subjectId: "subject-calendar",
+      teacherId: database.prepare("SELECT id FROM users WHERE role='ADMIN' LIMIT 1").get().id,
+      roomId: "room-calendar", dayOfWeek: "TUE", slotIndex: 1, startTime: "10:00", endTime: "11:00",
+    }] }).expect(201);
+  const snapshotId = published.body.snapshotId;
+  assert.ok(snapshotId);
+  await request(app).post(`/api/admin/timetable/history/${snapshotId}/rollback`)
+    .set("Authorization", `Bearer ${token}`).send({}).expect(200);
+  const activeSlots = database.prepare("SELECT id,day_of_week FROM timetable_slots WHERE active=1 AND is_recurring=1").all();
+  assert.deepEqual(activeSlots.map((row) => row.day_of_week), ["MON"]);
+  const audit = await request(app).get("/api/admin/audit-logs").set("Authorization", `Bearer ${token}`).expect(200);
+  assert.ok(audit.body.logs.some((row) => row.action === "PUBLISH_TIMETABLE"));
+  assert.ok(audit.body.logs.some((row) => row.action === "ROLLBACK_TIMETABLE"));
+  database.close();
+});
+
+test("faculty leave returns eligible free teachers and admin can reassign a lecture", async () => {
+  const { app, database } = createTestApp();
+  const now = new Date().toISOString();
+  const adminLogin = await request(app).post("/api/auth/login")
+    .send({ email: "admin@school.local", password: "ChangeMe123!" }).expect(200);
+  const adminToken = adminLogin.body.token;
+  const teacherA = await request(app).post("/api/admin/teachers")
+    .set("Authorization", `Bearer ${adminToken}`)
+    .send({ staffId: "LEAVE-A", email: "leave-a@school.local", name: "Leave Teacher", password: "Teacher123!" })
+    .expect(201);
+  const teacherB = await request(app).post("/api/admin/teachers")
+    .set("Authorization", `Bearer ${adminToken}`)
+    .send({ staffId: "LEAVE-B", email: "leave-b@school.local", name: "Cover Teacher", password: "Teacher123!" })
+    .expect(201);
+  database.prepare(`
+    INSERT INTO courses
+      (id,code,name,semester,working_days,max_lectures_per_day,slot_duration_minutes,day_start_time,break_slots,active,created_at)
+    VALUES ('course-leave','LEV','Leave Course',1,'["MON","TUE"]',4,60,'09:00','[]',1,?)
+  `).run(now);
+  database.prepare("INSERT INTO batches (id,course_id,name,strength,active,created_at) VALUES ('batch-leave','course-leave','LEV-A',20,1,?)")
+    .run(now);
+  database.prepare(`
+    INSERT INTO subjects
+      (id,course_id,code,name,type,weekly_lectures_required,consecutive_slots,requires_room_type,active,created_at)
+    VALUES ('subject-leave','course-leave','LEV-1','Leave Subject','THEORY',1,1,'CLASSROOM',1,?)
+  `).run(now);
+  database.prepare("INSERT INTO rooms (id,name,type,capacity,active,created_at) VALUES ('room-leave','Leave Room','CLASSROOM',30,1,?)")
+    .run(now);
+  database.prepare(`
+    INSERT INTO teacher_assignments (id,teacher_id,course_id,batch_id,subject_id,active,created_at)
+    VALUES ('assignment-leave-a',?,'course-leave','batch-leave','subject-leave',1,?)
+  `).run(teacherA.body.id, now);
+  database.prepare(`
+    INSERT INTO teacher_assignments (id,teacher_id,course_id,batch_id,subject_id,active,created_at)
+    VALUES ('assignment-leave-b',?,'course-leave','batch-leave','subject-leave',1,?)
+  `).run(teacherB.body.id, now);
+  database.prepare(`
+    INSERT INTO timetable_slots
+      (id,batch_id,course_id,subject_id,teacher_id,room_id,day_of_week,slot_index,start_time,end_time,is_recurring,date_override,active,created_at)
+    VALUES ('slot-leave','batch-leave','course-leave','subject-leave',?,'room-leave','MON',0,'09:00','10:00',1,NULL,1,?)
+  `).run(teacherA.body.id, now);
+
+  const teacherLogin = await request(app).post("/api/auth/login")
+    .send({ email: "leave-a@school.local", password: "Teacher123!" }).expect(200);
+  const leave = await request(app).post("/api/teacher/leave")
+    .set("Authorization", `Bearer ${teacherLogin.body.token}`)
+    .send({ date: "2026-01-05", reason: "Personal leave" }).expect(201);
+  assert.equal(leave.body.suggestions.length, 1);
+  assert.equal(leave.body.suggestions[0].candidates[0].id, teacherB.body.id);
+
+  const reassigned = await request(app).post(`/api/admin/faculty-leaves/${leave.body.id}/reassign`)
+    .set("Authorization", `Bearer ${adminToken}`)
+    .send({ slotId: "slot-leave", substituteTeacherId: teacherB.body.id }).expect(201);
+  assert.ok(reassigned.body.overrideId);
+  const openLeaves = await request(app).get("/api/admin/faculty-leaves")
+    .set("Authorization", `Bearer ${adminToken}`).expect(200);
+  assert.equal(openLeaves.body.leaves.length, 0);
+  const audit = await request(app).get("/api/admin/audit-logs").set("Authorization", `Bearer ${adminToken}`).expect(200);
+  assert.ok(audit.body.logs.some((row) => row.action === "SUBMIT_FACULTY_LEAVE"));
+  assert.ok(audit.body.logs.some((row) => row.action === "REASSIGN_FACULTY_LEAVE_SLOT"));
   database.close();
 });
